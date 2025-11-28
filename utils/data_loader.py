@@ -112,19 +112,32 @@ class Dataset_Union_ALL(Dataset):
                 "path": self.image_paths[index],
             }
 
-    def _set_file_paths(self, paths):
-        self.image_paths = []
-        self.label_paths = []
+    # def _set_file_paths(self, paths):
+    #     self.image_paths = []
+    #     self.label_paths = []
 
-        # if ${path}/labelsTr exists, search all .nii.gz
-        for path in paths:
-            d = os.path.join(path, f"labels{self.data_type}")
-            if os.path.exists(d):
-                for name in os.listdir(d):
-                    base = os.path.basename(name).split(".nii.gz")[0]
-                    label_path = os.path.join(path, f"labels{self.data_type}", f"{base}.nii.gz")
-                    self.image_paths.append(label_path.replace("labels", "images"))
-                    self.label_paths.append(label_path)
+    #     # if ${path}/labelsTr exists, search all .nii.gz
+    #     for path in paths:
+    #         d = os.path.join(path, f"labels{self.data_type}")
+    #         if os.path.exists(d):
+    #             for name in os.listdir(d):
+    #                 base = os.path.basename(name).split(".nii.gz")[0]
+    #                 label_path = os.path.join(path, f"labels{self.data_type}", f"{base}.nii.gz")
+    #                 self.image_paths.append(label_path.replace("labels", "images"))
+    #                 self.label_paths.append(label_path)
+                    
+    def _set_file_paths(self, paths):
+        """
+        paths is expected to be a list of dicts, each with keys 'image' and 'label'.
+        Example: [{"image": "...", "label": "..."}, ...]
+        """
+        self.image_paths = [p["image"] for p in paths]
+        self.label_paths = [p["label"] for p in paths]
+
+        assert len(self.image_paths) == len(self.label_paths), (
+            f"Number of images ({len(self.image_paths)}) does not match "
+            f"number of labels ({len(self.label_paths)})"
+        )
 
 
 class Dataset_Union_ALL_Val(Dataset_Union_ALL):

@@ -12,9 +12,12 @@ if __name__ == "__main__":
     model = medim.create_model("SAM-Med3D", pretrained=True, checkpoint_path=ckpt_path)
 
     ''' 2. read and pre-process your input data '''
-    img_path = "./test_data/amos_val_toy_data/imagesVa/amos_0013.nii.gz"
-    gt_path = "./test_data/amos_val_toy_data/labelsVa/amos_0013.nii.gz"
-    out_path = "./test_data/amos_val_toy_data/pred/amos_0013.nii.gz"
+    # img_path = "./test_data/amos_val_toy_data/imagesVa/amos_0013.nii.gz"
+    img_path = "/data/blobfuse/PSMA_PCA_LESIONS_SEGMENTATION/data_resampled_results/data/imagesTr/PSMA-01-003_0001.nii.gz"
+    # gt_path = "./test_data/amos_val_toy_data/labelsVa/amos_0013.nii.gz"
+    gt_path = "/data/blobfuse/PSMA_PCA_LESIONS_SEGMENTATION/data_resampled_results/data/labelsTr/PSMA-01-003.nii.gz"
+    # out_path = "./test_data/amos_val_toy_data/pred/amos_0013.nii.gz"
+    out_path = "/data/blobfuse/PSMA_PCA_LESIONS_SEGMENTATION/data_resampled_results/PSMA-01-003_pred.nii.gz"
     
     ''' 3. infer with the pre-trained SAM-Med3D model '''
     print("Validation start! plz wait for some times.")

@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 import torchio as tio
-from monai.losses import DiceCELoss
+from monai.losses import DiceCELoss, DiceLoss, DiceFocalLoss
 from torch.backends import cudnn
 from torch.cuda import amp
 from torch.nn.parallel import DistributedDataParallel as DDP
@@ -86,7 +86,7 @@ def get_dataloaders(args):
                                         args.img_size)),  # crop only object region
             tio.RandomFlip(axes=(0, 1, 2)),
         ]),
-        threshold=1000)
+        threshold=0)
 
     if args.multi_gpu:
         train_sampler = DistributedSampler(train_dataset)
@@ -133,7 +133,8 @@ class BaseTrainer:
         self.norm_transform = tio.ZNormalization(masking_method=lambda x: x > 0)
 
     def set_loss_fn(self):
-        self.seg_loss = DiceCELoss(sigmoid=True, squared_pred=True, reduction='mean')
+        # self.seg_loss = DiceCELoss(sigmoid=True, squared_pred=True, reduction='mean')
+        self.seg_loss = DiceLoss(sigmoid=True, reduction='mean')
 
     def set_optimizer(self):
         if self.args.multi_gpu:
@@ -221,7 +222,7 @@ class BaseTrainer:
                 "best_loss": self.best_loss,
                 "best_dice": self.best_dice,
                 "args": self.args,
-                "used_datas": img_datas,
+                # "used_datas": img_datas,
             }, join(MODEL_SAVE_PATH, f"sam_model_{describe}.pth"))
 
     def batch_forward(self, sam_model, image_embedding, gt3D, low_res_masks, points=None):
@@ -344,7 +345,7 @@ class BaseTrainer:
                 image3D = image3D.unsqueeze(dim=1)
 
                 image3D = image3D.to(device)
-                gt3D = gt3D.to(device).type(torch.long)
+                gt3D = gt3D.to(device).float()#type(torch.long)
                 with torch.amp.autocast("cuda"):
                     image_embedding = sam_model.image_encoder(image3D)
 
@@ -455,7 +456,7 @@ class BaseTrainer:
         logger.info(f'Total dice: {self.dices}')
         logger.info('=====================================================================')
         logger.info(f'args : {self.args}')
-        logger.info(f'Used datasets : {img_datas}')
+        # logger.info(f'Used datasets : {img_datas}')
         logger.info('=====================================================================')
 
 

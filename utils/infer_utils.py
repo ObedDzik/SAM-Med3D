@@ -104,7 +104,7 @@ def sam_model_infer(model,
     if roi_gt is not None and (roi_gt == 0).all() and num_clicks > 0:
         # If GT is empty, and we need clicks, result is likely empty.
         # SAM might still predict something with a central click, but let's return empty.
-        print("Warning: roi_gt is empty. Prediction will be empty.")
+        # print("Warning: roi_gt is empty. Prediction will be empty.")
         return np.zeros_like(roi_image.cpu().numpy().squeeze()), None # Return None for low_res_mask
 
     with torch.no_grad():
@@ -150,12 +150,12 @@ def sam_model_infer(model,
                 boxes=None,
                 masks=prev_low_res_mask,
             )
-
             low_res_masks, _ = model.mask_decoder(
                 image_embeddings=image_embeddings,
                 image_pe=model.prompt_encoder.get_dense_pe(),
                 sparse_prompt_embeddings=sparse_embeddings,
                 dense_prompt_embeddings=dense_embeddings,
+                multimask_output=False
             )
             # Update prev_low_res_mask for next iteration's prompt encoder input
             prev_low_res_mask = low_res_masks.detach() 
@@ -240,6 +240,14 @@ def get_subject_and_meta_info(img_path, gt_path):
         image=tio.ScalarImage(img_path),
         label=tio.LabelMap(gt_path) 
     )
+    
+    if subject.image.data.dtype == torch.int64:
+        subject.image.set_data(subject.image.data.float())  # float32
+
+    # Convert label map to int16
+    if subject.label.data.dtype == torch.int64:
+        subject.label.set_data(subject.label.data.to(torch.int16))
+
     return subject, meta_info
 
 
@@ -265,6 +273,7 @@ def data_preprocess(subject, meta_info, category_index, target_spacing, crop_siz
     # step-3: try to crop or pad roi region (with normalization)
     crop_transform = tio.CropOrPad(mask_name='label', target_shape=(crop_size, crop_size, crop_size))
     norm_transform = tio.ZNormalization(masking_method=lambda x: x > 0)
+    
     roi_image, roi_label, meta_info = get_roi_from_subject(
         subject_canonical, meta_info, crop_transform, norm_transform
     )
@@ -379,16 +388,19 @@ def get_category_list_and_zero_mask(gt_path):
     return unique_fg_labels, np.zeros(meta["original_numpy_shape"], dtype=np.uint8)
 
 
-def validate_paired_img_gt(model, img_path, gt_path, output_path, num_clicks=1, crop_size=128, target_spacing=(1.5, 1.5, 1.5), seed=233):
+def validate_paired_img_gt(model, img_path, gt_path, output_path = None, num_clicks=1, crop_size=128, target_spacing=(1.5, 1.5, 1.5), seed=233):
     # Set seed hwithin the function
     torch.manual_seed(seed)
     np.random.seed(seed)
-
-    os.makedirs(osp.dirname(output_path), exist_ok=True)
+    category_dice_scores = {}
+    if output_path is not None:
+        os.makedirs(osp.dirname(output_path), exist_ok=True)
     
     exist_categories, final_pred_numpy_original_grid = get_category_list_and_zero_mask(gt_path)
-    _, gt_meta_for_saving = read_arr_from_nifti(gt_path, get_meta_info=True)
+    gt_array, gt_meta_for_saving = read_arr_from_nifti(gt_path, get_meta_info=True)
     subject, meta_info = get_subject_and_meta_info(img_path, gt_path)
+    
+    # print(f'inside validate_paired {exist_categories}')
 
     for category_index in exist_categories:
         category_specific_subject = copy.deepcopy(subject)
@@ -400,6 +412,8 @@ def validate_paired_img_gt(model, img_path, gt_path, output_path, num_clicks=1, 
                                                           category_index=category_index,
                                                           target_spacing=target_spacing,
                                                           crop_size=crop_size)
+        
+        # print(f"roi_label {torch.unique(roi_label)}")
 
         roi_pred_numpy, _ = sam_model_infer(model, roi_image, roi_gt=roi_label, 
                                             num_clicks=num_clicks,
@@ -407,6 +421,528 @@ def validate_paired_img_gt(model, img_path, gt_path, output_path, num_clicks=1, 
 
         cls_pred_original_grid = data_postprocess(roi_pred_numpy, meta_info)
         final_pred_numpy_original_grid[cls_pred_original_grid == 1] = category_index
+        
+        gt_category_mask = (gt_array == category_index)  # Ground truth mask
+        pred_category_mask = (cls_pred_original_grid == 1)  # Prediction mask
+        # -------------------------------------------------------------------
+
+        # Dice calculation
+        intersection = np.sum(gt_category_mask & pred_category_mask)
+        union = np.sum(gt_category_mask) + np.sum(pred_category_mask)
+
+        if union > 0:
+            dice = 2.0 * intersection / union
+        else:
+            dice = 1.0 if intersection == 0 else 0.0
+
+        category_dice_scores[category_index] = dice
+
+    # Overall dice (mean across categories)
+    overall_dice = np.mean(list(category_dice_scores.values())) if category_dice_scores else 0.0
+    
+
+    return overall_dice, category_dice_scores#
+
+    # Save the combined prediction which is on the original GT's grid
+    # save_numpy_to_nifti(final_pred_numpy_original_grid, output_path, gt_meta_for_saving)
+    
+    
+    
+
+####new mothods
+def validate_paired_img_gt_with_larger_crop(model, img_path, gt_path, output_path, 
+                                            num_clicks=1, crop_size=256, target_spacing=(1.5, 1.5, 1.5), 
+                                            seed=233):
+    """
+    Modified validation that uses a larger crop size to avoid missing lesions
+    """
+    # Set seed within the function
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    import os.path as osp
+    os.makedirs(osp.dirname(output_path), exist_ok=True)
+    
+    exist_categories, final_pred_numpy_original_grid = get_category_list_and_zero_mask(gt_path)
+    _, gt_meta_for_saving = read_arr_from_nifti(gt_path, get_meta_info=True)
+    subject, meta_info = get_subject_and_meta_info(img_path, gt_path)
+    
+    print(f'inside validate_paired {exist_categories}')
+
+    for category_index in exist_categories:
+        category_specific_subject = copy.deepcopy(subject)
+        category_specific_meta_info = copy.deepcopy(meta_info)
+        
+        # Use larger crop size to capture more of the image
+        roi_image, roi_label, meta_info = data_preprocess(category_specific_subject,
+                                                          category_specific_meta_info,
+                                                          category_index=category_index,
+                                                          target_spacing=target_spacing,
+                                                          crop_size=crop_size)  # Larger crop
+        
+        # print(f"roi_label {torch.unique(roi_label)}")
+        # print(f"roi_image shape: {roi_image.shape}")
+
+        # If the crop is larger than SAM can handle, use sliding window on this ROI
+        if crop_size > 128:
+            roi_pred_numpy = sliding_window_on_large_roi(model, roi_image, roi_label, 
+                                                         patch_size=(128, 128, 128),
+                                                         overlap=0.25, num_clicks=num_clicks)
+        else:
+            # Use original inference for smaller crops
+            roi_pred_numpy, _ = sam_model_infer(model, roi_image, roi_gt=roi_label, 
+                                              num_clicks=num_clicks, prev_low_res_mask=None)
+
+        cls_pred_original_grid = data_postprocess(roi_pred_numpy, meta_info)
+        final_pred_numpy_original_grid[cls_pred_original_grid == 1] = category_index
 
     # Save the combined prediction which is on the original GT's grid
     save_numpy_to_nifti(final_pred_numpy_original_grid, output_path, gt_meta_for_saving)
+
+
+def sliding_window_on_large_roi(model, roi_image, roi_label, patch_size=(128, 128, 128), 
+                                overlap=0.25, num_clicks=1):
+    """
+    Apply sliding window inference on a large ROI that's already been properly preprocessed
+    This maintains your preprocessing while allowing larger coverage
+    """
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.eval()
+    model = model.to(device)
+    
+    roi_image = roi_image.to(device)
+    roi_label = roi_label.to(device) if roi_label is not None else None
+    
+    # Get patch coordinates
+    patches_coords = get_patch_coordinates(roi_image.shape[2:], patch_size, overlap)
+    
+    # Initialize prediction and weight volumes
+    prediction_volume = torch.zeros_like(roi_image[:, :1, ...])  # Same spatial dims, single channel
+    weight_volume = torch.zeros_like(roi_image[:, :1, ...])
+    
+    # print(f"Processing {len(patches_coords)} patches...")
+    
+    with torch.no_grad():
+        for i, coords in enumerate(patches_coords):
+            d_start, d_end, h_start, h_end, w_start, w_end = coords
+            
+            # Extract patch and corresponding GT
+            patch = roi_image[:, :, d_start:d_end, h_start:h_end, w_start:w_end]
+            patch_gt = roi_label[:, :, d_start:d_end, h_start:h_end, w_start:w_end] if roi_label is not None else None
+            
+            # Ensure patch is exactly the target size
+            patch, patch_gt = ensure_patch_size(patch, patch_gt, patch_size)
+            
+            try:
+                # Move tensors to CPU for sam_model_infer (it handles device internally)
+                patch_cpu = patch.cpu()
+                patch_gt_cpu = patch_gt.cpu() if patch_gt is not None else None
+                
+                # Use your existing SAM inference
+                patch_pred, _ = sam_model_infer(model, patch_cpu, roi_gt=patch_gt_cpu,
+                                              prompt_generator=random_sample_next_click,
+                                              num_clicks=num_clicks, prev_low_res_mask=None)
+                
+                # Convert to tensor
+                patch_pred_tensor = torch.from_numpy(patch_pred).float().to(device)
+                if patch_pred_tensor.dim() == 3:
+                    patch_pred_tensor = patch_pred_tensor.unsqueeze(0).unsqueeze(0)
+                
+                # Crop back to original patch size if we padded
+                actual_d, actual_h, actual_w = d_end - d_start, h_end - h_start, w_end - w_start
+                patch_pred_tensor = patch_pred_tensor[:, :, :actual_d, :actual_h, :actual_w]
+                
+                # Add to prediction volume
+                prediction_volume[:, :, d_start:d_end, h_start:h_end, w_start:w_end] += patch_pred_tensor
+                weight_volume[:, :, d_start:d_end, h_start:h_end, w_start:w_end] += 1.0
+                
+                # print(f"Processed patch {i+1}/{len(patches_coords)}")
+                
+            except Exception as e:
+                print(f"Error processing patch {i+1}: {e}")
+                continue
+    
+    # Average overlapping regions
+    weight_volume[weight_volume == 0] = 1
+    final_prediction = prediction_volume / weight_volume
+    final_prediction = (final_prediction > 0.5).float()
+    
+    return final_prediction.squeeze().cpu().numpy().astype(np.uint8)
+
+
+def ensure_patch_size(patch, patch_gt, target_size):
+    """
+    Ensure patch is exactly target_size by padding if necessary
+    """
+    target_d, target_h, target_w = target_size
+    current_d, current_h, current_w = patch.shape[2:]
+    
+    if (current_d, current_h, current_w) == (target_d, target_h, target_w):
+        return patch, patch_gt
+    
+    # Calculate padding
+    pad_d = max(0, target_d - current_d)
+    pad_h = max(0, target_h - current_h)
+    pad_w = max(0, target_w - current_w)
+    
+    # Pad patch
+    if pad_d > 0 or pad_h > 0 or pad_w > 0:
+        patch = F.pad(patch, (0, pad_w, 0, pad_h, 0, pad_d), mode='constant', value=0)
+        if patch_gt is not None:
+            patch_gt = F.pad(patch_gt, (0, pad_w, 0, pad_h, 0, pad_d), mode='constant', value=0)
+    
+    return patch, patch_gt
+
+
+def get_patch_coordinates(volume_shape, patch_size, overlap_ratio):
+    """
+    Generate coordinates for sliding window patches
+    """
+    d, h, w = volume_shape
+    pd, ph, pw = patch_size
+    
+    step_d = max(1, int(pd * (1 - overlap_ratio)))
+    step_h = max(1, int(ph * (1 - overlap_ratio)))
+    step_w = max(1, int(pw * (1 - overlap_ratio)))
+    
+    coordinates = []
+    
+    for d_start in range(0, d, step_d):
+        for h_start in range(0, h, step_h):
+            for w_start in range(0, w, step_w):
+                d_end = min(d_start + pd, d)
+                h_end = min(h_start + ph, h)
+                w_end = min(w_start + pw, w)
+                
+                # Ensure minimum patch size
+                if (d_end - d_start) >= pd//2 and (h_end - h_start) >= ph//2 and (w_end - w_start) >= pw//2:
+                    coordinates.append((d_start, d_end, h_start, h_end, w_start, w_end))
+    
+    return coordinates
+
+
+# Alternative: Modify your existing CropOrPad to be less aggressive
+def validate_paired_img_gt_smart_crop(model, img_path, gt_path, output_path=None, 
+                                      num_clicks=1, min_crop_size=128, max_crop_size=320, 
+                                      target_spacing=(1.5, 1.5, 1.5), seed=233):
+    """
+    Use adaptive cropping that chooses crop size based on lesion distribution
+    """
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    import os.path as osp
+    if output_path:
+        os.makedirs(osp.dirname(output_path), exist_ok=True)
+    
+    exist_categories, final_pred_numpy_original_grid = get_category_list_and_zero_mask(gt_path)
+    gt_array, gt_meta_for_saving = read_arr_from_nifti(gt_path, get_meta_info=True)
+    subject, meta_info = get_subject_and_meta_info(img_path, gt_path)
+
+    category_dice_scores = {}
+    
+    # print(f'inside validate_paired {exist_categories}')
+
+    for category_index in exist_categories:
+        category_specific_subject = copy.deepcopy(subject)
+        category_specific_meta_info = copy.deepcopy(meta_info)
+        
+        # Determine optimal crop size based on lesion extent
+        optimal_crop_size = determine_optimal_crop_size(category_specific_subject, 
+                                                        category_index, 
+                                                        min_crop_size, max_crop_size,
+                                                        target_spacing)
+        
+        # print(f"Using crop size: {optimal_crop_size} for category {category_index}")
+        
+        # If the required size exceeds our max, we need a different strategy
+        if optimal_crop_size >= max_crop_size:
+            # print(f"Lesion too large for single crop ({optimal_crop_size} > {max_crop_size}), using full volume approach")
+            cls_pred_original_grid = process_large_lesion_full_volume(
+                model, category_specific_subject, category_specific_meta_info,
+                category_index, target_spacing, num_clicks
+            )
+        else:
+            roi_image, roi_label, meta_info = data_preprocess(category_specific_subject,
+                                                                       category_specific_meta_info,
+                                                                       category_index=category_index,
+                                                                       target_spacing=target_spacing,
+                                                                       crop_size=optimal_crop_size)
+            
+            # print(f"After preprocessing - roi_label unique: {torch.unique(roi_label)}")
+            # print(f"roi_image shape: {roi_image.shape}, roi_label shape: {roi_label.shape}")
+            
+            if roi_label is not None and (roi_label > 0).any():
+                # print(f"Found {(roi_label > 0).sum().item()} positive label voxels")
+                
+                if optimal_crop_size <= 128:
+                    # Use original SAM inference
+                    roi_pred_numpy, _ = sam_model_infer(model, roi_image, roi_gt=roi_label, 
+                                                      num_clicks=num_clicks, prev_low_res_mask=None)
+                # else:
+                #     # Use sliding window on the optimally-sized ROI
+                #     roi_pred_numpy = sliding_window_on_large_roi(model, roi_image, roi_label,
+                #                                                  patch_size=(128, 128, 128),
+                #                                                  overlap=0.25, num_clicks=num_clicks)
+
+                    cls_pred_original_grid = data_postprocess(roi_pred_numpy, meta_info)
+            else:
+                # print("WARNING: No positive labels found in ROI after preprocessing!")
+                # Use fallback approach for this case
+                cls_pred_original_grid = process_large_lesion_full_volume(
+                    model, category_specific_subject, category_specific_meta_info,
+                    category_index, target_spacing, num_clicks
+                )
+        
+        final_pred_numpy_original_grid[cls_pred_original_grid == 1] = category_index
+        
+                    # --------- FIX: Build GT mask from GT, not from prediction ----------
+        # gt_category_mask = (gt_array == category_index)  # Ground truth mask
+        # pred_category_mask = (cls_pred_original_grid == 1)  # Prediction mask
+        # -------------------------------------------------------------------
+
+        # Dice calculation
+        # intersection = np.sum(gt_category_mask & pred_category_mask)
+        # union = np.sum(gt_category_mask) + np.sum(pred_category_mask)
+
+        # if union > 0:
+        #     dice = 2.0 * intersection / union
+        # else:
+        #     dice = 1.0 if intersection == 0 else 0.0
+
+        # category_dice_scores[category_index] = dice
+
+    # Overall dice (mean across categories)
+    # overall_dice = np.mean(list(category_dice_scores.values())) if category_dice_scores else 0.0
+    
+    save_numpy_to_nifti(final_pred_numpy_original_grid, output_path, gt_meta_for_saving)
+
+    # return overall_dice, category_dice_scores#, final_pred_numpy_original_grid
+
+
+
+
+def determine_optimal_crop_size(subject, category_index, min_size, max_size, target_spacing):
+    """
+    Determine optimal crop size based on lesion distribution
+    """
+    # Make label category-specific BEFORE resampling
+    label_data = subject.label.data.clone()
+    new_label_data = torch.zeros_like(label_data)
+    new_label_data[label_data == category_index] = 1
+    subject.label.set_data(new_label_data)
+    
+    category_mask = (new_label_data == 1)
+    
+    if not category_mask.any():
+        # print(f"No lesions found for category {category_index}")
+        return min_size
+    
+    # print(f"Found {category_mask.sum().item()} voxels for category {category_index} before resampling")
+    
+    # Apply same preprocessing as your pipeline
+    resampler = tio.Resample(target=target_spacing)
+    subject_resampled = resampler(subject)
+    
+    transform_canonical = tio.ToCanonical()
+    subject_canonical = transform_canonical(subject_resampled)
+    
+    # Get category mask in canonical space
+    canonical_label = subject_canonical.label.data.clone()
+    canonical_category_mask = (canonical_label == 1)  # Now it should be 1, not category_index
+    
+    if not canonical_category_mask.any():
+        # print(f"No lesions found for category {category_index} after resampling/canonical")
+        return min_size
+    
+    # print(f"Found {canonical_category_mask.sum().item()} voxels after resampling/canonical")
+    
+    # Find bounding box of all lesions
+    indices = torch.where(canonical_category_mask[0])  # Remove channel dimension
+    if len(indices[0]) == 0:
+        return min_size
+    
+    min_d, max_d = indices[0].min().item(), indices[0].max().item()
+    min_h, max_h = indices[1].min().item(), indices[1].max().item()
+    min_w, max_w = indices[2].min().item(), indices[2].max().item()
+    
+    # print(f"Lesion bounding box: D[{min_d}:{max_d}], H[{min_h}:{max_h}], W[{min_w}:{max_w}]")
+    
+    # Calculate required size with some margin
+    required_d = max_d - min_d + 32  # Add margin
+    required_h = max_h - min_h + 32
+    required_w = max_w - min_w + 32
+    
+    # Choose crop size that accommodates the largest dimension
+    required_size = max(required_d, required_h, required_w)
+    
+    # print(f"Required size: {required_size}")
+    
+    # Round up to nearest power of 2 or common size
+    if required_size <= min_size:
+        return min_size
+    # elif required_size <= 160:
+    #     return 160
+    # elif required_size <= 192:
+    #     return 192
+    # elif required_size <= 224:
+    #     return 224
+    # elif required_size <= 256:
+    #     return 256
+    # elif required_size <= 320:
+    #     return 320
+    else:
+        return max_size  # This will trigger full volume processing
+
+
+def data_preprocess_adaptive(subject, meta_info, category_index, target_spacing, crop_size):
+    """
+    Adaptive preprocessing that uses variable crop size
+    """
+    # Make the label category-specific IN THE TIO SUBJECT
+    label_data_for_cat = subject.label.data.clone()
+    new_label_data = torch.zeros_like(label_data_for_cat)
+    new_label_data[label_data_for_cat == category_index] = 1
+    subject.label.set_data(new_label_data)
+
+    meta_info["original_subject_affine"] = subject.image.affine.copy()
+    meta_info["original_subject_spatial_shape"] = subject.image.spatial_shape
+
+    # step-1: resample online
+    resampler = tio.Resample(target=target_spacing)
+    subject_resampled = resampler(subject)
+
+    # step-2: canonicalize
+    transform_canonical = tio.ToCanonical()
+    subject_canonical = transform_canonical(subject_resampled)
+
+    # step-3: crop or pad with adaptive size
+    crop_transform = tio.CropOrPad(mask_name='label', target_shape=(crop_size, crop_size, crop_size))
+    norm_transform = tio.ZNormalization(masking_method=lambda x: x > 0)
+    
+    roi_image, roi_label, meta_info = get_roi_from_subject_adaptive(
+        subject_canonical, meta_info, crop_transform, norm_transform
+    )
+    
+    return roi_image, roi_label, meta_info
+
+
+def get_roi_from_subject_adaptive(subject_canonical, meta_info, crop_transform, norm_transform):
+    """
+    Modified ROI extraction that handles variable crop sizes
+    """
+    meta_info["canonical_subject_shape"] = subject_canonical.spatial_shape
+    meta_info["canonical_subject_affine"] = subject_canonical.image.affine.copy()
+
+    padding_params, cropping_params = crop_transform._compute_center_crop_or_pad(subject_canonical)
+    subject_cropped = crop_transform(subject_canonical)
+    
+    meta_info["padding_params_functional"] = padding_params
+    meta_info["cropping_params_functional"] = cropping_params
+    meta_info["roi_subject_affine"] = subject_cropped.image.affine.copy()
+    
+    img3D_roi = subject_cropped.image.data.clone().detach()
+    img3D_roi = norm_transform(img3D_roi.squeeze(dim=1))
+    img3D_roi = img3D_roi.unsqueeze(dim=1)
+
+    gt3D_roi = subject_cropped.label.data.clone().detach()
+
+    # Make 5D tensors
+    def correct_roi_dim(roi_tensor): 
+        if roi_tensor.ndim == 3:
+            roi_tensor = roi_tensor.unsqueeze(0).unsqueeze(0)
+        if roi_tensor.ndim == 4:
+            roi_tensor = roi_tensor.unsqueeze(0)
+        if roi_tensor.shape[1] != 1:
+            roi_tensor = roi_tensor[:, 0:1, ...]
+        return roi_tensor
+    
+    img3D_roi = correct_roi_dim(img3D_roi)
+    gt3D_roi = correct_roi_dim(gt3D_roi)
+
+    return img3D_roi, gt3D_roi, meta_info
+
+
+def process_large_lesion_full_volume(model, subject, meta_info, category_index, target_spacing, num_clicks):
+    """
+    Process very large lesions that don't fit in reasonable crop sizes
+    by applying sliding window on the full canonical volume
+    """
+    print("Processing large lesion using full volume approach...")
+    
+    # Make the label category-specific
+    label_data_for_cat = subject.label.data.clone()
+    new_label_data = torch.zeros_like(label_data_for_cat)
+    new_label_data[label_data_for_cat == category_index] = 1
+    subject.label.set_data(new_label_data)
+
+    meta_info["original_subject_affine"] = subject.image.affine.copy()
+    meta_info["original_subject_spatial_shape"] = subject.image.spatial_shape
+
+    # Apply resampling and canonicalization
+    resampler = tio.Resample(target=target_spacing)
+    subject_resampled = resampler(subject)
+    
+    transform_canonical = tio.ToCanonical()
+    subject_canonical = transform_canonical(subject_resampled)
+    
+    meta_info["canonical_subject_shape"] = subject_canonical.spatial_shape
+    meta_info["canonical_subject_affine"] = subject_canonical.image.affine.copy()
+
+    # Get full canonical image and label
+    canonical_image = subject_canonical.image.data.clone().detach()  # (1, D, H, W)
+    canonical_label = subject_canonical.label.data.clone().detach()  # (1, D, H, W)
+    
+    # Normalize the full image
+    norm_transform = tio.ZNormalization(masking_method=lambda x: x > 0)
+    canonical_image_normalized = norm_transform(canonical_image)  # (1, D, H, W)
+    canonical_image_batch = canonical_image_normalized.unsqueeze(0)  # (1, 1, D, H, W)
+    canonical_label_batch = canonical_label.unsqueeze(0)  # (1, 1, D, H, W)
+    
+    # print(f"Full volume shape: {canonical_image_batch.shape}")
+    # print(f"Total positive voxels in full volume: {(canonical_label_batch > 0).sum().item()}")
+    
+    # Apply sliding window on the full volume
+    prediction_full = sliding_window_on_large_roi(
+        model, canonical_image_batch, canonical_label_batch,
+        patch_size=(128, 128, 128), overlap=0.5, num_clicks=num_clicks  # Higher overlap for large lesions
+    )
+    
+    # Convert back to original space using the canonical affine
+    # Create a dummy meta_info for postprocessing
+    full_volume_meta = {
+        "canonical_subject_shape": subject_canonical.spatial_shape,
+        "canonical_subject_affine": subject_canonical.image.affine.copy(),
+        "original_subject_affine": meta_info["original_subject_affine"],
+        "original_subject_spatial_shape": meta_info["original_subject_spatial_shape"]
+    }
+    
+    # Create prediction in canonical space
+    pred_label_map_canonical = tio.LabelMap(
+        tensor=torch.from_numpy(prediction_full).float().unsqueeze(0),  # Add channel dim
+        affine=full_volume_meta["canonical_subject_affine"]
+    )
+    
+    # Create reference image in original space
+    reference_tensor_shape = (1, *full_volume_meta["original_subject_spatial_shape"])
+    reference_image_original_space = tio.ScalarImage(
+        tensor=torch.zeros(reference_tensor_shape),
+        affine=full_volume_meta["original_subject_affine"]
+    )
+    
+    # Resample prediction back to original grid
+    resampler_to_original_grid = tio.Resample(
+        target=reference_image_original_space,
+        image_interpolation='nearest'
+    )
+    
+    pred_resampled_to_original_space = resampler_to_original_grid(pred_label_map_canonical)
+    final_pred_numpy_dhw = pred_resampled_to_original_space.data.squeeze(0).cpu().numpy()
+    final_pred_numpy = final_pred_numpy_dhw.astype(np.uint8)
+    
+    return final_pred_numpy.transpose(2, 1, 0)  # Convert to ZYX order
+
+
+
+
+####################################################################################################
